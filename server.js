@@ -5,6 +5,7 @@ const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
 const os = require('os');
+const { lex } = require('./lib/lang/parser');
 
 const MODES = ['deob', 'inspect', 'html'];
 const MAX_FILE_BYTES = Number(process.env.MAX_FILE_BYTES) || 5 * 1024 * 1024;
@@ -21,7 +22,7 @@ app.get('/', (req, res) => {
   res.json({
     status: 'ok',
     service: 'lua-devirtualizer-api',
-    usage: 'POST /deobfuscate with form-data: file=<script.lua>, mode=deob|inspect|html',
+    usage: 'POST /deobfuscate with form-data: file=<script.lua>, mode=deob|inspect|html, format=text|json',
   });
 });
 
@@ -41,8 +42,24 @@ function guard(req, res, next) {
 
 const readIfExists = file => (fs.existsSync(file) ? fs.readFileSync(file, 'utf8') : null);
 
+// Indents with four spaces instead of tabs. Lines that continue a string keep theirs, they are part of its text.
+function spaces(source, dialect) {
+  let strings;
+  try {
+    strings = lex(source, { dialect }).filter(token => token.k === 'str');
+  } catch {
+    return source;
+  }
+  let next = 0;
+  return source.replace(/^\t+/gm, (tabs, at) => {
+    while (next < strings.length && strings[next].e <= at) next++;
+    return next < strings.length && strings[next].p < at ? tabs : '    '.repeat(tabs.length);
+  });
+}
+
 // POST /deobfuscate
-// Form-data: file (script .lua), mode (optional: "deob" | "inspect" | "html")
+// Form-data: file (script .lua), mode (optional: "deob" | "inspect" | "html"), format (optional: "text" | "json")
+// The answer is the result itself as text (the page for mode=html); format=json adds the details. Errors are JSON.
 app.post('/deobfuscate', guard, upload.single('file'), (req, res) => {
   if (!req.file) {
     return res.status(400).json({ error: 'No file uploaded. Use form-data field "file".' });
@@ -84,13 +101,23 @@ app.post('/deobfuscate', guard, upload.single('file'), (req, res) => {
           });
         }
         const { input, output, page, stack, ...details } = report;
+        // latin1 keeps the bytes of the script as they are
+        let text = mode === 'inspect' ? null : fs.readFileSync(outputPath, 'latin1');
+        if (text !== null) text = spaces(text, report.dialect);
+        if (req.body.format !== 'json') {
+          res.set('X-State', report.state);
+          if (mode === 'inspect') return res.type('text/plain').send(stdout);
+          if (mode === 'html') return res.type('html').send(readIfExists(path.join(outputDir, 'result.html')));
+          res.set('Content-Type', 'text/plain; charset=utf-8');
+          return res.send(Buffer.from(text, 'latin1'));
+        }
         res.json({
           ok: !err,
           mode,
           state: report.state, // "ok" | "plain" | "incomplete"
           stdout,
           stderr,
-          source: mode === 'inspect' ? null : readIfExists(outputPath),
+          source: text === null ? null : Buffer.from(text, 'latin1').toString('utf8'),
           ...(mode === 'html' && { html: readIfExists(path.join(outputDir, 'result.html')) }),
           report: details,
         });
