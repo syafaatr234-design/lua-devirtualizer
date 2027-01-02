@@ -11,7 +11,9 @@ const MODES = ['deob', 'inspect', 'html'];
 const MAX_FILE_BYTES = Number(process.env.MAX_FILE_BYTES) || 5 * 1024 * 1024;
 // One script can need several GB of memory, so only a few run at the same time.
 const MAX_JOBS = Number(process.env.MAX_JOBS) || 2;
-const TIMEOUT_S = Number(process.env.TIMEOUT_S) || 240;
+// Seconds per script when the request names no timeout, and the most it can ask for.
+const TIMEOUT_S = Number(process.env.TIMEOUT_S) || 300;
+const MAX_TIMEOUT_S = Number(process.env.MAX_TIMEOUT_S) || 600;
 const API_KEY = process.env.API_KEY;
 
 const app = express();
@@ -22,7 +24,7 @@ app.get('/', (req, res) => {
   res.json({
     status: 'ok',
     service: 'lua-devirtualizer-api',
-    usage: 'POST /deobfuscate with form-data: file=<script.lua>, mode=deob|inspect|html, format=text|json',
+    usage: 'POST /deobfuscate with form-data: file=<script.lua>, mode=deob|inspect|html, format=text|json, timeout=<seconds>',
   });
 });
 
@@ -58,7 +60,8 @@ function spaces(source, dialect) {
 }
 
 // POST /deobfuscate
-// Form-data: file (script .lua), mode (optional: "deob" | "inspect" | "html"), format (optional: "text" | "json")
+// Form-data: file (script .lua), mode (optional: "deob" | "inspect" | "html"), format (optional: "text" | "json"),
+//            timeout (optional, seconds; also as ?timeout=)
 // The answer is the result itself as text (the page for mode=html); format=json adds the details. Errors are JSON.
 app.post('/deobfuscate', guard, upload.single('file'), (req, res) => {
   if (!req.file) {
@@ -72,11 +75,17 @@ app.post('/deobfuscate', guard, upload.single('file'), (req, res) => {
     return res.status(400).json({ error: `Unknown mode. Use one of: ${MODES.join(', ')}.` });
   }
 
+  const timeout = Number(req.body.timeout ?? req.query.timeout ?? TIMEOUT_S);
+  if (!(timeout > 0 && timeout <= MAX_TIMEOUT_S)) {
+    fs.rmSync(inputPath, { force: true });
+    return res.status(400).json({ error: `timeout must be between 1 and ${MAX_TIMEOUT_S} seconds.` });
+  }
+
   const outputDir = fs.mkdtempSync(path.join(os.tmpdir(), 'deob-out-'));
   const outputPath = path.join(outputDir, 'result.lua');
   const reportPath = path.join(outputDir, 'report.json');
 
-  const args = [inputPath, '--report', reportPath, '--timeout', String(TIMEOUT_S)];
+  const args = [inputPath, '--report', reportPath, '--timeout', String(timeout)];
   if (mode === 'inspect') args.push('--inspect');
   else args.push('-o', outputPath);
   if (mode === 'html') args.push('--html');
@@ -87,7 +96,7 @@ app.post('/deobfuscate', guard, upload.single('file'), (req, res) => {
     process.execPath,
     ['deob.js', ...args],
     // a little longer than the tool's own limit, so that it can still write what it has
-    { cwd: __dirname, maxBuffer: 1024 * 1024 * 50, timeout: (TIMEOUT_S + 30) * 1000 },
+    { cwd: __dirname, maxBuffer: 1024 * 1024 * 50, timeout: (timeout + 30) * 1000 },
     (err, stdout, stderr) => {
       running--;
       try {
